@@ -96,6 +96,7 @@ class ScriptedModel(http.server.BaseHTTPRequestHandler):
     requests = []
     log = None
     slow = 4.0
+    truncate_responses = 0
     lock = threading.Lock()
 
     def log_message(self, *args):
@@ -112,6 +113,10 @@ class ScriptedModel(http.server.BaseHTTPRequestHandler):
         if users and "slowly" in users[-1].splitlines()[-1]:
             time.sleep(ScriptedModel.slow)
         payload = "".join(f"data: {json.dumps(c)}\n\n" for c in answer(body)) + "data: [DONE]\n\n"
+        if ScriptedModel.truncate_responses:
+            ScriptedModel.truncate_responses -= 1
+            # A clean EOF after one delta: neither DONE nor a finish reason.
+            payload = payload.split("\n\n", 1)[0] + "\n\n"
         data = payload.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

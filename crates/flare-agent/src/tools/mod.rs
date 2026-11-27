@@ -16,6 +16,7 @@ pub mod write;
 
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -58,7 +59,7 @@ pub fn string_arg(args: &Value, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("Validation failed for tool arguments: `{name}` must be a string"))
 }
 
-/// An optional number argument, as a whole number.
+/// An optional number argument.
 pub fn number_arg(args: &Value, name: &str) -> Result<Option<f64>, String> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -66,6 +67,33 @@ pub fn number_arg(args: &Value, name: &str) -> Result<Option<f64>, String> {
             format!("Validation failed for tool arguments: `{name}` must be a number")
         }),
     }
+}
+
+/// The largest integer every JSON/f64 consumer can represent exactly.
+const MAX_WHOLE_NUMBER: u64 = (1 << 53) - 1;
+
+fn whole_number_error(name: &str) -> String {
+    format!(
+        "Validation failed for tool arguments: `{name}` must be a finite non-negative whole number no greater than {MAX_WHOLE_NUMBER}"
+    )
+}
+
+/// An optional whole-number argument, validated before its consumer uses it.
+pub fn whole_number_arg(args: &Value, name: &str) -> Result<Option<f64>, String> {
+    let value = number_arg(args, name)?;
+    if let Some(value) = value {
+        bounded_usize(value, name)?;
+    }
+    Ok(value)
+}
+
+/// Convert a validated JSON number without f64-to-usize saturation.
+pub fn bounded_usize(value: f64, name: &str) -> Result<usize, String> {
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > MAX_WHOLE_NUMBER as f64
+    {
+        return Err(whole_number_error(name));
+    }
+    usize::try_from(value as u64).map_err(|_| whole_number_error(name))
 }
 
 /// The work directory, if not `/work` (the tests, a run outside a Vessel).
@@ -266,11 +294,21 @@ pub fn openai(specs: &[Spec]) -> Value {
 /// Run a file tool by name; `None` for a name that is not one (`say` is
 /// the loop's).
 pub fn run_file_tool(name: &str, args: &Value) -> Option<Outcome> {
+    run_file_tool_within(name, args, None)
+}
+
+/// Run a file tool within the turn budget left. Bash clamps its own timeout
+/// to this budget; the other file tools have no blocking budget of their own.
+pub fn run_file_tool_within(
+    name: &str,
+    args: &Value,
+    remaining: Option<Duration>,
+) -> Option<Outcome> {
     Some(match name {
         "read" => read::run(args),
         "write" => write::run(args),
         "edit" => edit::run(args),
-        "bash" => bash::run(args),
+        "bash" => bash::run_within(args, remaining),
         _ => return None,
     })
 }

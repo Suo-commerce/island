@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-use super::{Outcome, number_arg, string_arg, work_path};
+use super::{Outcome, bounded_usize, string_arg, whole_number_arg, work_path};
 use crate::truncate::{By, MAX_BYTES, MAX_LINES, format_size, head};
 
 /// The tool's description for the model.
@@ -38,8 +38,8 @@ pub fn parameters() -> Value {
 pub fn run(args: &Value) -> Outcome {
     let (path, offset, limit) = match (
         string_arg(args, "path"),
-        number_arg(args, "offset"),
-        number_arg(args, "limit"),
+        whole_number_arg(args, "offset"),
+        whole_number_arg(args, "limit"),
     ) {
         (Ok(path), Ok(offset), Ok(limit)) => (path, offset, limit),
         (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
@@ -70,10 +70,16 @@ pub fn select(
     offset: Option<f64>,
     limit: Option<f64>,
 ) -> Result<String, String> {
+    let offset = offset
+        .map(|value| bounded_usize(value, "offset"))
+        .transpose()?;
+    let limit = limit
+        .map(|value| bounded_usize(value, "limit"))
+        .transpose()?;
     let all: Vec<&str> = text.split('\n').collect();
     let total = all.len();
     let start = match offset {
-        Some(offset) if offset >= 1.0 => offset as usize - 1,
+        Some(offset) if offset >= 1 => offset - 1,
         _ => 0,
     };
     if start >= total {
@@ -82,8 +88,7 @@ pub fn select(
             "Offset {shown} is beyond end of file ({total} lines total)"
         ));
     }
-    let limit = limit.map(|limit| limit.max(0.0) as usize);
-    let end = limit.map_or(total, |limit| (start + limit).min(total));
+    let end = limit.map_or(total, |limit| start.saturating_add(limit).min(total));
     let selected = all[start..end].join("\n");
     let truncation = head(&selected, MAX_LINES, MAX_BYTES);
     let first = start + 1;
@@ -170,6 +175,80 @@ mod tests {
         assert_eq!(
             select(&one, "big.txt", None, None),
             Ok("[Line 1 is 60.0KB, exceeds 50.0KB limit. Use bash: sed -n '1p' big.txt | head -c 51200]".to_owned())
+        );
+    }
+
+    fn whole_number_error(name: &str) -> String {
+        format!(
+            "Validation failed for tool arguments: `{name}` must be a finite non-negative whole number no greater than 9007199254740991"
+        )
+    }
+
+    #[test]
+    fn range_selection_rejects_invalid_numbers_without_panicking() {
+        for (name, value) in [
+            ("offset", -1.0),
+            ("offset", 1.5),
+            ("offset", f64::NAN),
+            ("offset", f64::INFINITY),
+            ("offset", 9_007_199_254_740_992.0),
+            ("limit", -1.0),
+            ("limit", 1.5),
+            ("limit", 1e100),
+        ] {
+            let (offset, limit) = if name == "offset" {
+                (Some(value), None)
+            } else {
+                (None, Some(value))
+            };
+            assert_eq!(
+                select("a\nb", "f", offset, limit),
+                Err(whole_number_error(name)),
+                "{name}={value}"
+            );
+        }
+        assert_eq!(
+            select("a\nb\nc", "f", Some(2.0), Some(1e100)),
+            Err(whole_number_error("limit"))
+        );
+        assert_eq!(
+            select("a\nb\nc", "f", Some(2.0), Some(9_007_199_254_740_991.0)),
+            Ok("b\nc".to_owned())
+        );
+    }
+
+    #[test]
+    fn public_arguments_are_validated_before_the_file_is_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("numbered.txt");
+        std::fs::write(&path, "a\nb").unwrap();
+        for (name, value) in [
+            ("offset", -1.0),
+            ("offset", 1.5),
+            ("limit", -1.0),
+            ("limit", 1e100),
+        ] {
+            let mut args = serde_json::json!({"path": path});
+            args[name] = serde_json::json!(value);
+            assert_eq!(run(&args), Outcome::error(whole_number_error(name)));
+        }
+
+        let missing = directory.path().join("missing.txt");
+        let mut args = serde_json::json!({"path": missing});
+        args["offset"] = serde_json::json!(-1.0);
+        assert_eq!(run(&args), Outcome::error(whole_number_error("offset")));
+    }
+
+    #[test]
+    fn zero_and_an_offset_just_past_the_end_keep_their_meanings() {
+        assert_eq!(
+            select("a\nb", "f", Some(0.0), Some(1.0)),
+            Ok("a\n\n[1 more lines in file. Use offset=2 to continue.]".to_owned())
+        );
+        assert!(select("a\nb", "f", Some(0.0), Some(0.0)).is_ok());
+        assert_eq!(
+            select("a\nb", "f", Some(3.0), Some(1.0)),
+            Err("Offset 3 is beyond end of file (2 lines total)".to_owned())
         );
     }
 }

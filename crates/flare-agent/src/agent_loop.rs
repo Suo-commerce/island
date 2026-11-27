@@ -16,10 +16,12 @@
 //! "Forking, step by step"), which are the run's to carry out; a
 //! promotion ends the loop, since Taso ends the run for it.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::message::{Assistant, Message, Stop};
-use crate::tools::{Outcome, Spec, run_file_tool};
+use crate::tools::{Outcome, Spec, run_file_tool_within};
 
 /// One model call.
 #[derive(Clone, Debug)]
@@ -37,8 +39,14 @@ pub struct Completion {
 
 /// The model.
 pub trait Model {
-    /// The model's answer to `messages`, with `tools` to call.
-    fn complete(&mut self, messages: &[Message], tools: &[Spec]) -> Result<Completion, String>;
+    /// The model's answer to `messages`, with `tools` to call. `remaining`
+    /// is the whole turn's budget left, or `None` where turns are not timed.
+    fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[Spec],
+        remaining: Option<Duration>,
+    ) -> Result<Completion, String>;
 }
 
 /// What the loop needs from the run around it.
@@ -53,6 +61,11 @@ pub trait Host {
     fn record(&mut self, entry: Value);
     /// A round of tool calls ended: the run may end a turn here.
     fn round(&mut self, history: &[Message]) -> Result<(), String>;
+    /// The turn budget left. `None` means no turn deadline applies, as while
+    /// a prime waits for an outstanding fork set.
+    fn turn_remaining(&self) -> Option<Duration> {
+        None
+    }
     /// A tool is about to run (its name is known and its arguments are an
     /// object).
     fn begin(&mut self, _tool: &str) {}
@@ -111,10 +124,22 @@ pub fn run(
     }
     for _ in 0..MAX_CALLS {
         let messages = host.window(history);
-        let completion = match model.complete(&messages, tools) {
+        let completion = match model.complete(&messages, tools, host.turn_remaining()) {
             Ok(completion) => completion,
             Err(why) => {
                 host.record(json!({ "kind": "model_error", "error": why }));
+                // A deadline can interrupt a model before it answers. This is
+                // still a safe conversation boundary: Seal and resume it in a
+                // fresh turn instead of failing the whole task.
+                if host
+                    .turn_remaining()
+                    .is_some_and(|remaining| remaining.is_zero())
+                {
+                    if let Err(why) = host.round(history) {
+                        return Ended::Failed(why);
+                    }
+                    continue;
+                }
                 return Ended::Failed(why);
             }
         };
@@ -234,7 +259,8 @@ fn call_tool(
             None => Outcome::error("Validation failed for tool arguments: `text` must be a string"),
         };
     }
-    run_file_tool(name, &args).unwrap_or_else(|| Outcome::error(format!("Tool {name} not found")))
+    run_file_tool_within(name, &args, host.turn_remaining())
+        .unwrap_or_else(|| Outcome::error(format!("Tool {name} not found")))
 }
 
 /// The tasks the arguments of `fork` give: one per child.
@@ -326,7 +352,12 @@ mod tests {
     pub struct Scripted(pub Vec<Assistant>);
 
     impl Model for Scripted {
-        fn complete(&mut self, _: &[Message], _: &[Spec]) -> Result<Completion, String> {
+        fn complete(
+            &mut self,
+            _: &[Message],
+            _: &[Spec],
+            _: Option<Duration>,
+        ) -> Result<Completion, String> {
             if self.0.is_empty() {
                 return Err("the script ended".to_owned());
             }

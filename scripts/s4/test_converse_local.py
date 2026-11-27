@@ -170,6 +170,7 @@ class Converse(unittest.TestCase):
         wait_for("the broker", lambda: self.connects(port))
 
         ScriptedModel.requests = []
+        ScriptedModel.truncate_responses = 0
         model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ScriptedModel)
         threading.Thread(target=model.serve_forever, daemon=True).start()
         self.addCleanup(model.shutdown)
@@ -334,6 +335,27 @@ class Converse(unittest.TestCase):
         starts = [e for e in self.agent_log() if e["event"] == "start"]
         self.assertEqual(starts[-1]["cursor"], first_task)
 
+    def test_clean_provider_eof_is_retried_through_the_real_socket(self):
+        ScriptedModel.truncate_responses = 1
+        out = self.say("survive a clean EOF")
+        task = self.tasks()[0]
+        self.assertIn(f"agent (to #{task}): I wrote hello.txt for: survive a clean EOF", out, out)
+        self.assertEqual(len(ScriptedModel.requests), 3, "one retry, then the next agent round")
+        self.assertEqual(ScriptedModel.requests[0], ScriptedModel.requests[1],
+                         "the retry is the same provider request")
+        with open(os.path.join(self.work, "hello.txt")) as fh:
+            self.assertEqual(fh.read(), "survive a clean EOF")
+
+    def test_two_clean_provider_eofs_fail_without_running_the_partial_call(self):
+        ScriptedModel.truncate_responses = 2
+        out = self.say("fail after a clean EOF")
+        task = self.tasks()[0]
+        self.assertIn(f"agent (to #{task}): I could not finish this:", out, out)
+        self.assertIn("incomplete provider stream", out, out)
+        self.assertEqual(len(ScriptedModel.requests), 2, "one automatic retry, no more")
+        self.assertEqual(ScriptedModel.requests[0], ScriptedModel.requests[1])
+        self.assertFalse(os.path.exists(os.path.join(self.work, "hello.txt")),
+                         "the truncated tool call never runs")
 
     def test_a_verse_waits_for_approval_and_is_written_once_signed_as_the_vessel(self):
         out = self.say("please propose a verse about this")

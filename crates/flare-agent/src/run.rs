@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use crate::agent_loop::{self, Ended, Host, Model};
 use crate::field::{Declared, Field, Forked, Promoted};
 use crate::island::{Forks, MAX_NOTE, Note, Progress, Tasks, Whoami};
-use crate::message::{Message, window};
+use crate::message::{Message, tail, window};
 use crate::tools::{Spec, specs, specs_with_forks, work_path};
 
 /// A turn ends at the next tool round after this long (docs/slice-2.md,
@@ -292,15 +292,29 @@ pub fn load() -> Result<(State, Vec<Message>), String> {
 
 /// Keep the state and the conversation for the next Seal.
 pub fn save(state: &State, history: &[Message]) -> Result<(), String> {
-    let from = history.len().saturating_sub(KEEP);
     write_atomic(
         &flare_file("history.json"),
-        &serde_json::to_vec(&history[from..]).map_err(|error| error.to_string())?,
+        &serde_json::to_vec(&tail(history, KEEP)).map_err(|error| error.to_string())?,
     )?;
     write_atomic(
         &flare_file("state.json"),
         &serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?,
     )
+}
+
+/// The clock used for turn deadlines. Tests can supply one they advance by
+/// hand; the rest of a run keeps using real [`Instant`] values.
+pub trait Clock {
+    /// The current instant.
+    fn now(&self) -> Instant;
+}
+
+struct RealClock;
+
+impl Clock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// The agent.
@@ -312,6 +326,7 @@ pub struct Agent<'a> {
     history: Vec<Message>,
     turn: u64,
     sealed_at: Instant,
+    clock: Box<dyn Clock>,
     tools: Vec<Spec>,
     forks: Option<&'a mut dyn Forks>,
     /// How long it waits for what.
@@ -335,6 +350,7 @@ impl<'a> Agent<'a> {
             history,
             turn,
             sealed_at: Instant::now(),
+            clock: Box::new(RealClock),
             tools: specs(),
             forks: None,
             waits: Waits::default(),
@@ -346,6 +362,13 @@ impl<'a> Agent<'a> {
     pub fn with_forks(mut self, forks: &'a mut dyn Forks) -> Self {
         self.forks = Some(forks);
         self.tools = specs_with_forks();
+        self
+    }
+
+    /// Use `clock` for turn deadlines, starting the current turn now.
+    pub fn with_clock(mut self, clock: impl Clock + 'static) -> Self {
+        self.clock = Box::new(clock);
+        self.sealed_at = self.clock.now();
         self
     }
 
@@ -412,6 +435,7 @@ impl<'a> Agent<'a> {
             state: &mut self.state,
             turn: &mut self.turn,
             sealed_at: &mut self.sealed_at,
+            clock: &*self.clock,
             system,
             waits: self.waits,
             child: false,
@@ -623,6 +647,7 @@ impl<'a> Agent<'a> {
             state: &mut self.state,
             turn: &mut self.turn,
             sealed_at: &mut self.sealed_at,
+            clock: &*self.clock,
             system,
             waits: self.waits,
             child: true,
@@ -704,7 +729,7 @@ impl<'a> Agent<'a> {
             self.turn
         );
         self.turn += 1;
-        self.sealed_at = Instant::now();
+        self.sealed_at = self.clock.now();
         Ok(())
     }
 }
@@ -717,6 +742,7 @@ struct TaskHost<'a> {
     state: &'a mut State,
     turn: &'a mut u64,
     sealed_at: &'a mut Instant,
+    clock: &'a dyn Clock,
     system: Message,
     waits: Waits,
     /// Whether this is a fork child: it cannot fork.
@@ -976,10 +1002,24 @@ impl Host for TaskHost<'_> {
         }
     }
 
+    fn turn_remaining(&self) -> Option<Duration> {
+        // While a fork set is out the prime ends no turn: one more Seal and
+        // it could not promote any of the children (Taso's M7).
+        if fork_set().is_ok_and(|set| set.is_some()) {
+            return None;
+        }
+        Some(
+            self.waits
+                .turn
+                .saturating_sub(self.clock.now().saturating_duration_since(*self.sealed_at)),
+        )
+    }
+
     fn round(&mut self, history: &[Message]) -> Result<(), String> {
-        // While a fork set is out the prime ends no turn: one more Seal
-        // and it could not promote any of the children (Taso's M7).
-        if self.sealed_at.elapsed() < self.waits.turn || fork_set().is_ok_and(|set| set.is_some()) {
+        if self
+            .turn_remaining()
+            .is_none_or(|remaining| !remaining.is_zero())
+        {
             return Ok(());
         }
         save(self.state, history)?;
@@ -992,7 +1032,7 @@ impl Host for TaskHost<'_> {
             *self.turn
         );
         *self.turn += 1;
-        *self.sealed_at = Instant::now();
+        *self.sealed_at = self.clock.now();
         Ok(())
     }
 
@@ -1065,7 +1105,7 @@ impl Host for TaskHost<'_> {
             *self.turn, set.set
         );
         *self.turn += 1;
-        *self.sealed_at = Instant::now();
+        *self.sealed_at = self.clock.now();
         self.record(json!({
             "kind": "fork", "set": set.set, "slots": set.slots, "sealed": sealed,
             "tasks": set.tasks.len(),

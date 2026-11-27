@@ -1,10 +1,10 @@
 //! HTTP/1.1 over a Unix socket, the little the agent needs: one request
 //! per connection, the answer's body by length, chunked, or to the end.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// An answer.
 #[derive(Debug)]
@@ -24,9 +24,28 @@ pub fn ask(
     body: &[u8],
     quiet: Duration,
 ) -> std::io::Result<Answer> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(quiet))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    ask_within(socket, method, target, body, quiet, None)
+}
+
+/// Send one request with both an inactivity timeout and an absolute deadline.
+/// Every socket operation refreshes its timeout from the time left at `until`.
+pub fn ask_within(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    quiet: Duration,
+    until: Option<Instant>,
+) -> std::io::Result<Answer> {
+    if until.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(deadline_expired());
+    }
+    let stream = UnixStream::connect(socket)?;
+    let mut stream = BudgetedStream {
+        stream,
+        quiet,
+        until,
+    };
     write!(
         stream,
         "{method} {target} HTTP/1.1\r\nHost: island\r\nConnection: close\r\n\
@@ -35,6 +54,69 @@ pub fn ask(
     )?;
     stream.write_all(body)?;
     read_answer(BufReader::new(stream))
+}
+
+fn deadline_expired() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "the turn deadline expired")
+}
+
+struct BudgetedStream {
+    stream: UnixStream,
+    quiet: Duration,
+    until: Option<Instant>,
+}
+
+impl BudgetedStream {
+    fn timeout(&self, maximum: Duration) -> std::io::Result<Duration> {
+        let timeout = self.until.map_or(maximum, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(maximum)
+        });
+        if timeout.is_zero() {
+            Err(deadline_expired())
+        } else {
+            Ok(timeout)
+        }
+    }
+}
+
+impl Read for BudgetedStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let timeout = self.timeout(self.quiet)?;
+        self.stream.set_read_timeout(Some(timeout))?;
+        let read = self.stream.read(buffer);
+        if read.is_err()
+            && self
+                .until
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Err(deadline_expired())
+        } else {
+            read
+        }
+    }
+}
+
+impl Write for BudgetedStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let timeout = self.timeout(Duration::from_secs(30))?;
+        self.stream.set_write_timeout(Some(timeout))?;
+        let written = self.stream.write(buffer);
+        if written.is_err()
+            && self
+                .until
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Err(deadline_expired())
+        } else {
+            written
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 fn bad(what: impl Into<String>) -> std::io::Error {

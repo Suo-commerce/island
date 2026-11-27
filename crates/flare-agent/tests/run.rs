@@ -1,14 +1,16 @@
 //! The agent's run against a stand-in Warden, a scripted model and tasks
 //! from a list: what it declares, records and keeps, across a restart.
 
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use flare_agent::agent_loop::{Completion, Model};
 use flare_agent::field::{Declared, Field, Forked, Promoted};
 use flare_agent::island::{Forks, Note, Progress, Tasks, Whoami};
 use flare_agent::message::{Assistant, Message, Stop, ToolCall};
-use flare_agent::run::{Agent, ForkSet, State, Stepped, Waits, action_key, fork_set, load, save};
+use flare_agent::run::{
+    Agent, Clock, ForkSet, State, Stepped, Waits, action_key, fork_set, load, save,
+};
 use flare_agent::tools::{Spec, set_work};
 use flare_core::session::{SayRequest, Task};
 
@@ -192,10 +194,33 @@ fn tool_results(history: &[Message]) -> Vec<(String, String, bool)> {
         .collect()
 }
 
+fn assert_pairs(messages: &[Message]) {
+    let mut expected = std::collections::VecDeque::new();
+    for message in messages {
+        match message {
+            Message::System { .. } | Message::User { .. } => {
+                assert!(expected.is_empty(), "a task has unmatched tool results");
+            }
+            Message::Assistant(answer) => {
+                assert!(expected.is_empty(), "an answer interrupts tool results");
+                expected.extend(answer.calls.iter().map(|call| call.id.clone()));
+            }
+            Message::Tool { call_id, .. } => {
+                assert_eq!(expected.pop_front().as_deref(), Some(call_id.as_str()));
+            }
+        }
+    }
+}
+
 struct Script(Vec<Assistant>, Vec<Vec<Message>>);
 
 impl Model for Script {
-    fn complete(&mut self, messages: &[Message], _: &[Spec]) -> Result<Completion, String> {
+    fn complete(
+        &mut self,
+        messages: &[Message],
+        _: &[Spec],
+        _: Option<Duration>,
+    ) -> Result<Completion, String> {
         self.1.push(messages.to_vec());
         if self.0.is_empty() {
             return Err("the script ended".into());
@@ -365,6 +390,260 @@ fn a_task_is_worked_answered_and_sealed_and_the_next_start_goes_on_after_it() {
             .any(|m| matches!(m, Message::User { text } if text.contains("draft the verse")))
     );
     assert_eq!(warden.declared[0].2, action_key(5, "reply", 0));
+}
+
+#[test]
+fn the_saved_tail_and_restart_keep_the_active_task_and_complete_call_groups() {
+    let _one = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    set_work(dir.path());
+    let mut history = vec![Message::User {
+        text: "the long task".into(),
+    }];
+    for round in 0..200 {
+        let id = format!("call-{round}");
+        history.push(Message::Assistant(Assistant {
+            text: String::new(),
+            reasoning: String::new(),
+            calls: vec![ToolCall {
+                id: id.clone(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            }],
+            stop: Stop::ToolUse,
+        }));
+        history.push(Message::Tool {
+            call_id: id,
+            name: "read".into(),
+            text: "ok".into(),
+            is_error: false,
+        });
+    }
+    history.push(Message::Assistant(answer("done", &[])));
+    assert_eq!(history.len(), flare_agent::run::KEEP + 2);
+    save(&State::default(), &history).unwrap();
+
+    let (_, saved) = load().unwrap();
+    assert_eq!(saved.len(), flare_agent::run::KEEP);
+    assert!(
+        matches!(saved.first(), Some(Message::User { text }) if text == "the long task"),
+        "the active task was dropped by the numeric tail cut"
+    );
+    assert_pairs(&saved);
+
+    let mut warden = Warden::default();
+    let mut model = Script(vec![answer("next done", &[])], Vec::new());
+    let mut tasks = List(vec![task(1, "continue")], Vec::new(), None);
+    let mut agent = Agent::new(&mut warden, &mut model, &mut tasks).unwrap();
+    assert_eq!(agent.step(), Ok(Stepped::Done(1)));
+    drop(agent);
+    let asked = &model.1[0];
+    assert_eq!(asked.len(), flare_agent::run::KEEP + 2);
+    assert!(matches!(asked.last(), Some(Message::User { text }) if text.contains("continue")));
+    assert_pairs(asked);
+    let (_, after) = load().unwrap();
+    assert!(
+        after
+            .iter()
+            .any(|message| matches!(message, Message::User { text } if text.contains("continue")))
+    );
+    assert_pairs(&after);
+}
+
+#[test]
+fn an_expired_turn_does_not_start_bash_and_seals_before_continuing() {
+    let _one = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    set_work(dir.path());
+    let mut model = Script(
+        vec![
+            answer(
+                "",
+                &[(
+                    "bash",
+                    serde_json::json!({
+                        "command": "printf ran > expired-before.txt",
+                        "timeout": 10
+                    }),
+                )],
+            ),
+            answer("Finished after the Seal.", &[]),
+        ],
+        Vec::new(),
+    );
+    let mut warden = Warden::default();
+    let mut tasks = List(vec![task(1, "cross a turn boundary")], Vec::new(), None);
+    let mut agent = Agent::new(&mut warden, &mut model, &mut tasks).unwrap();
+    agent.waits = quick();
+    agent.waits.turn = Duration::ZERO;
+    assert_eq!(agent.step(), Ok(Stepped::Done(1)));
+    drop(agent);
+
+    assert!(!dir.path().join("expired-before.txt").exists());
+    assert_eq!(
+        warden.turns,
+        vec![1, 2],
+        "one mid-task Seal, then the reply"
+    );
+    let results = tool_results(&model.1[1]);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].2, "the expired command needs an error result");
+    assert!(results[0].1.contains("turn deadline"), "{}", results[0].1);
+    assert_eq!(said(&warden.declared[0]).text, "Finished after the Seal.");
+}
+
+#[test]
+fn serial_bash_calls_share_the_turn_deadline_and_keep_all_results() {
+    let _one = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    set_work(dir.path());
+    let mut model = Script(
+        vec![
+            answer(
+                "",
+                &[
+                    (
+                        "bash",
+                        serde_json::json!({ "command": "sleep 2", "timeout": 10 }),
+                    ),
+                    (
+                        "bash",
+                        serde_json::json!({
+                            "command": "printf late > after-expiry.txt",
+                            "timeout": 10
+                        }),
+                    ),
+                ],
+            ),
+            answer("Finished after the Seal.", &[]),
+        ],
+        Vec::new(),
+    );
+    let mut warden = Warden::default();
+    let mut tasks = List(vec![task(1, "bound serial bash")], Vec::new(), None);
+    let mut agent = Agent::new(&mut warden, &mut model, &mut tasks).unwrap();
+    agent.waits = quick();
+    agent.waits.turn = Duration::from_millis(50);
+    let started = std::time::Instant::now();
+    assert_eq!(agent.step(), Ok(Stepped::Done(1)));
+    drop(agent);
+
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!dir.path().join("after-expiry.txt").exists());
+    assert_eq!(warden.turns, vec![1, 2]);
+    let results = tool_results(&model.1[1]);
+    assert_eq!(results.len(), 2, "every call keeps its matching result");
+    assert!(
+        results[0].2 && results[0].1.contains("timed out"),
+        "{results:?}"
+    );
+    assert!(
+        results[1].2 && results[1].1.contains("turn deadline"),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn a_model_interrupted_at_the_deadline_seals_and_resumes_instead_of_failing() {
+    let _one = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    set_work(dir.path());
+    struct SlowFailure(usize);
+    impl Model for SlowFailure {
+        fn complete(
+            &mut self,
+            _: &[Message],
+            _: &[Spec],
+            _: Option<Duration>,
+        ) -> Result<Completion, String> {
+            self.0 += 1;
+            if self.0 == 1 {
+                std::thread::sleep(Duration::from_millis(80));
+                return Err("interrupted at the test deadline".into());
+            }
+            Ok(Completion {
+                assistant: answer("Recovered after the Seal.", &[]),
+                digest: [9; 32],
+                bytes_in: 10,
+                bytes_out: 20,
+            })
+        }
+    }
+    let mut model = SlowFailure(0);
+    let mut warden = Warden::default();
+    let mut tasks = List(vec![task(1, "resume after model expiry")], Vec::new(), None);
+    let mut agent = Agent::new(&mut warden, &mut model, &mut tasks).unwrap();
+    agent.waits = quick();
+    agent.waits.turn = Duration::from_millis(30);
+    assert_eq!(agent.step(), Ok(Stepped::Done(1)));
+    drop(agent);
+
+    assert_eq!(model.0, 2);
+    assert_eq!(warden.turns, vec![1, 2]);
+    assert_eq!(said(&warden.declared[0]).text, "Recovered after the Seal.");
+}
+
+#[test]
+fn an_injected_clock_counts_model_time_and_resets_at_the_midturn_seal() {
+    let _one = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    set_work(dir.path());
+    #[derive(Clone)]
+    struct ManualClock(Arc<Mutex<Instant>>);
+    impl Clock for ManualClock {
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+    struct Advancing {
+        now: Arc<Mutex<Instant>>,
+        calls: usize,
+        budgets: Vec<Option<Duration>>,
+    }
+    impl Model for Advancing {
+        fn complete(
+            &mut self,
+            _: &[Message],
+            _: &[Spec],
+            remaining: Option<Duration>,
+        ) -> Result<Completion, String> {
+            self.budgets.push(remaining);
+            self.calls += 1;
+            let assistant = if self.calls == 1 {
+                *self.now.lock().unwrap_or_else(|e| e.into_inner()) += Duration::from_secs(60);
+                answer("", &[("say", serde_json::json!({"text": "still working"}))])
+            } else {
+                answer("Done in the next turn.", &[])
+            };
+            Ok(Completion {
+                assistant,
+                digest: [9; 32],
+                bytes_in: 10,
+                bytes_out: 20,
+            })
+        }
+    }
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let mut model = Advancing {
+        now: now.clone(),
+        calls: 0,
+        budgets: Vec::new(),
+    };
+    let mut warden = Warden::default();
+    let mut tasks = List(vec![task(1, "use a manual clock")], Vec::new(), None);
+    let mut agent = Agent::new(&mut warden, &mut model, &mut tasks)
+        .unwrap()
+        .with_clock(ManualClock(now));
+    agent.waits = quick();
+    agent.waits.turn = Duration::from_secs(60);
+    assert_eq!(agent.step(), Ok(Stepped::Done(1)));
+    drop(agent);
+
+    assert_eq!(
+        model.budgets,
+        vec![Some(Duration::from_secs(60)), Some(Duration::from_secs(60))]
+    );
+    assert_eq!(warden.turns, vec![1, 2]);
 }
 
 #[test]

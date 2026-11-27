@@ -8,16 +8,40 @@
 //! `reasoning_text` that has any, tool calls assembled by their index,
 //! and the finish reason mapped to a stop. A stream that names no finish
 //! reason stops as Pi's does for providers without one: on tool use if it
-//! asked for a tool, otherwise as finished.
+//! asked for a tool, otherwise as finished, but only after DONE. An ordinary
+//! JSON response is complete on its own; a stream that ends before DONE and
+//! without a finish reason is not.
 
 use serde_json::{Value, json};
 
 use crate::message::{Assistant, Message, Stop, ToolCall};
 use crate::tools::{Spec, openai};
 
+#[cfg(debug_assertions)]
+fn assert_pairs(messages: &[Message]) {
+    let mut expected = std::collections::VecDeque::new();
+    for message in messages {
+        match message {
+            Message::System { .. } | Message::User { .. } => {
+                assert!(expected.is_empty(), "a task has unmatched tool results");
+            }
+            Message::Assistant(answer) => {
+                assert!(expected.is_empty(), "an answer interrupts tool results");
+                expected.extend(answer.calls.iter().map(|call| call.id.clone()));
+            }
+            Message::Tool { call_id, .. } => {
+                assert_eq!(expected.pop_front().as_deref(), Some(call_id.as_str()));
+            }
+        }
+    }
+    assert!(expected.is_empty(), "an answer has unmatched tool calls");
+}
+
 /// The request body: the messages, the tools, streamed. No model is
 /// named: the island socket uses its default.
 pub fn request(messages: &[Message], tools: &[Spec]) -> Vec<u8> {
+    #[cfg(debug_assertions)]
+    assert_pairs(messages);
     let mut body = json!({
         "messages": messages.iter().map(Message::openai).collect::<Vec<_>>(),
         "stream": true,
@@ -37,6 +61,14 @@ struct Partial {
     arguments: String,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Termination {
+    #[default]
+    Incomplete,
+    Done,
+    NonStream,
+}
+
 /// The answer as it streams in.
 #[derive(Default)]
 pub struct Stream {
@@ -45,7 +77,9 @@ pub struct Stream {
     reasoning: String,
     calls: Vec<Partial>,
     finish: Option<String>,
-    done: bool,
+    termination: Termination,
+    /// A malformed data event, kept rather than silently ignored.
+    malformed: Option<String>,
     /// What the provider sent as an error inside the stream.
     error: Option<String>,
 }
@@ -68,13 +102,13 @@ impl Stream {
         };
         let data = data.trim();
         if data == "[DONE]" {
-            self.done = true;
+            self.termination = Termination::Done;
             return;
         }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-            return;
-        };
-        self.chunk(&chunk);
+        match serde_json::from_str::<Value>(data) {
+            Ok(chunk) => self.chunk(&chunk),
+            Err(error) => self.malformed = Some(format!("malformed SSE data: {error}")),
+        }
     }
 
     fn chunk(&mut self, chunk: &Value) {
@@ -144,7 +178,8 @@ impl Stream {
         // A last line without a newline.
         let rest = std::mem::take(&mut self.pending);
         self.line(String::from_utf8_lossy(&rest).trim());
-        let calls: Vec<ToolCall> = self
+        let incomplete = self.termination == Termination::Incomplete && self.finish.is_none();
+        let mut calls: Vec<ToolCall> = self
             .calls
             .into_iter()
             .enumerate()
@@ -163,8 +198,15 @@ impl Stream {
                 },
             })
             .collect();
-        let stop = if let Some(error) = self.error {
+        if incomplete || self.malformed.is_some() || self.error.is_some() {
+            calls.clear();
+        }
+        let stop = if let Some(why) = self.malformed {
+            Stop::Error(why)
+        } else if let Some(error) = self.error {
             Stop::Error(error)
+        } else if incomplete {
+            Stop::Error("incomplete provider stream".to_owned())
         } else {
             match self.finish.as_deref() {
                 Some("stop" | "end") => Stop::Stop,
@@ -172,7 +214,14 @@ impl Stream {
                 Some("tool_calls" | "function_call") => Stop::ToolUse,
                 Some(other) => Stop::Error(format!("Provider finish_reason: {other}")),
                 None if !calls.is_empty() => Stop::ToolUse,
-                None => Stop::Stop,
+                None => {
+                    if self.termination == Termination::Done {
+                        eprintln!(
+                            "flare: provider sent DONE without finish_reason; accepting compatibility fallback"
+                        );
+                    }
+                    Stop::Stop
+                }
             }
         };
         Assistant {
@@ -186,12 +235,21 @@ impl Stream {
 
 /// A whole response body, streamed or not, as an answer.
 pub fn read(body: &[u8]) -> Assistant {
+    if serde_json::from_slice::<Value>(body).is_ok_and(|whole| !whole.is_object()) {
+        return Assistant {
+            text: String::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            stop: Stop::Error("non-stream response must be a JSON object".to_owned()),
+        };
+    }
     // A provider that did not stream answers with one JSON object.
     if let Ok(whole) = serde_json::from_slice::<Value>(body)
         && whole.is_object()
     {
         let mut stream = Stream::default();
         stream.chunk(&whole);
+        stream.termination = Termination::NonStream;
         return stream.finish();
     }
     let mut stream = Stream::default();
@@ -289,6 +347,105 @@ mod tests {
         // A provider that did not stream.
         let whole = read(br#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#);
         assert_eq!((whole.text.as_str(), whole.stop), ("hi", Stop::Stop));
+    }
+
+    #[test]
+    fn malformed_sse_is_a_provider_error() {
+        for body in [
+            &b"data: not json\n\n"[..],
+            &b"data: {\"choices\": [\n\n"[..],
+        ] {
+            let answer = read(body);
+            assert!(
+                matches!(&answer.stop, Stop::Error(why) if why.contains("malformed SSE")),
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_eof_without_done_or_a_finish_reason_is_an_error() {
+        for body in [
+            &b""[..],
+            &b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"[..],
+        ] {
+            let answer = read(body);
+            assert!(
+                matches!(&answer.stop, Stop::Error(why) if why.contains("incomplete provider stream")),
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_incomplete_tool_call_is_not_returned_as_an_answer() {
+        let answer = read(
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"cut\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+        );
+        assert!(
+            matches!(&answer.stop, Stop::Error(why) if why.contains("incomplete provider stream")),
+            "{answer:?}"
+        );
+        assert!(answer.calls.is_empty(), "a partial call is not executable");
+    }
+
+    #[test]
+    fn done_without_a_finish_reason_keeps_the_compatibility_fallback() {
+        let answer = read(&sse(&[
+            json!({"choices": [{"delta": {"content": "done"}}]}),
+        ]));
+        assert_eq!((answer.text.as_str(), answer.stop), ("done", Stop::Stop));
+    }
+
+    #[test]
+    fn complete_non_stream_objects_do_not_need_stream_termination() {
+        let whole = read(br#"{"choices":[{"message":{"content":"hello"}}]}"#);
+        assert_eq!((whole.text.as_str(), whole.stop), ("hello", Stop::Stop));
+        for body in [&b"[]"[..], &b"null"[..], &b"\"text\""[..]] {
+            assert!(
+                matches!(read(body).stop, Stop::Error(why) if why.contains("non-stream response must be a JSON object")),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_request_rejects_unmatched_and_misordered_tool_results() {
+        let unmatched = vec![Message::Tool {
+            call_id: "missing".into(),
+            name: "read".into(),
+            text: "orphan".into(),
+            is_error: false,
+        }];
+        assert!(std::panic::catch_unwind(|| request(&unmatched, &[])).is_err());
+        let misordered = vec![
+            Message::Assistant(Assistant {
+                text: String::new(),
+                reasoning: String::new(),
+                calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                stop: Stop::ToolUse,
+            }),
+            Message::Tool {
+                call_id: "c2".into(),
+                name: "read".into(),
+                text: "wrong order".into(),
+                is_error: false,
+            },
+        ];
+        assert!(std::panic::catch_unwind(|| request(&misordered, &[])).is_err());
     }
 
     #[test]

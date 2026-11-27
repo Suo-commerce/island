@@ -47,8 +47,13 @@ pub fn parameters() -> Value {
     })
 }
 
-/// Run the tool.
+/// Run the tool without a surrounding turn deadline.
 pub fn run(args: &Value) -> Outcome {
+    run_within(args, None)
+}
+
+/// Run the tool with at most `remaining` of the surrounding turn left.
+pub fn run_within(args: &Value, remaining: Option<Duration>) -> Outcome {
     let (command, timeout) = match (string_arg(args, "command"), number_arg(args, "timeout")) {
         (Ok(command), Ok(timeout)) => (command, timeout),
         (Err(error), _) | (_, Err(error)) => return Outcome::error(error),
@@ -63,8 +68,13 @@ pub fn run(args: &Value) -> Outcome {
         }
         Some(seconds) => seconds,
     };
-    match execute(&command, Duration::from_secs_f64(timeout)) {
-        Ok(ran) => ran.outcome(timeout),
+    let requested = Duration::from_secs_f64(timeout);
+    let timeout = remaining.map_or(requested, |left| left.min(requested));
+    if timeout.is_zero() {
+        return Outcome::error("Command was not started: the turn deadline expired");
+    }
+    match execute(&command, timeout) {
+        Ok(ran) => ran.outcome(timeout.as_secs_f64()),
         Err(error) => Outcome::error(format!("Could not run the command: {error}")),
     }
 }
@@ -260,6 +270,30 @@ mod tests {
                 run(&serde_json::json!({ "command": "ls" })),
                 Outcome::text("here.txt\n")
             );
+        });
+    }
+
+    #[test]
+    fn a_turn_budget_preserves_normal_commands_and_argument_validation() {
+        with_work(|dir| {
+            assert_eq!(
+                run_within(
+                    &serde_json::json!({ "command": "printf ok", "timeout": 10 }),
+                    Some(Duration::from_secs(60)),
+                ),
+                Outcome::text("ok")
+            );
+            let expired = run_within(
+                &serde_json::json!({ "command": "printf late > late.txt", "timeout": 10 }),
+                Some(Duration::ZERO),
+            );
+            assert!(expired.is_error && expired.text.contains("turn deadline"));
+            assert!(!dir.join("late.txt").exists());
+            let invalid = run_within(
+                &serde_json::json!({ "command": "true", "timeout": -1 }),
+                Some(Duration::ZERO),
+            );
+            assert!(invalid.text.contains("Invalid timeout"));
         });
     }
 

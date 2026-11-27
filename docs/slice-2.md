@@ -117,7 +117,7 @@ The namespace is the one S2 used; on a node with one tenant it is only a name. S
 4. Declare actions (a reply, a verse). End the turn; Taso seals.
 5. Back to 2.
 
-**Turns.** A turn ends when the agent has replied or is waiting for Jarmo, and at least every two minutes of work, so a crash costs little. Every start rolls the files back to the last Seal *(ran)*, so the agent keeps nothing in memory it cannot rebuild from `/work`.
+**Turns.** A turn ends when the agent has replied or is waiting for Jarmo, and at least every two minutes of work, so a crash costs little. Model I/O, its one retry, and the serial bash calls share that one budget: bash gets the smaller of its own timeout and the time left, and an interrupted model or expired command does not fail the whole task. An unstarted expired bash call still gets its matching error result; the agent Seals at the next safe conversation boundary and goes on in a fresh turn. The deadline therefore means two minutes plus small scheduling and cleanup grace (a roughly 20 ms bash poll and at most seven seconds collecting its output after a kill), not an uninterruptible hard ceiling. Every start rolls the files back to the last Seal *(ran)*, so the agent keeps nothing in memory it cannot rebuild from `/work`.
 
 **Keys of actions are derived, never random:** `blake3(task id, purpose, index)`, 32 bytes. A turn redone after a crash declares its actions again, as new ops with the same keys. The session and the sender both treat a key they have already acted on as done, so Jarmo is neither told nor asked the same thing twice.
 

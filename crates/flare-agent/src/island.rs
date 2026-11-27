@@ -3,13 +3,13 @@
 //! the notes between a fork child and its prime.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flare_core::session::Task;
 use serde::{Deserialize, Serialize};
 
 use crate::agent_loop::{Completion, Model};
-use crate::http::ask;
+use crate::http::{ask, ask_within};
 use crate::message::Message;
 use crate::openai;
 use crate::tools::Spec;
@@ -246,30 +246,203 @@ impl Forks for Island {
 }
 
 impl Model for Island {
-    fn complete(&mut self, messages: &[Message], tools: &[Spec]) -> Result<Completion, String> {
+    fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[Spec],
+        remaining: Option<Duration>,
+    ) -> Result<Completion, String> {
         let request = openai::request(messages, tools);
-        // A model may think a long while between two pieces of its answer.
-        let answer = ask(
-            &self.path,
-            "POST",
-            "/v1/chat/completions",
-            &request,
-            Duration::from_secs(300),
-        )
-        .map_err(|error| format!("the model: {error}"))?;
-        let digest = call_digest(&request, &answer.body);
-        if answer.status != 200 {
-            let why = serde_json::from_slice::<serde_json::Value>(&answer.body)
-                .ok()
-                .and_then(|value| value["error"]["message"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| String::from_utf8_lossy(&answer.body).into_owned());
-            return Err(format!("the model ({}): {why}", answer.status));
+        // Both attempts share the turn's one absolute deadline; retrying must
+        // never grant another full model budget.
+        let until = remaining.map(|left| Instant::now() + left);
+        for attempt in 0..2 {
+            // A model may think a long while between two pieces of its answer.
+            let answer = ask_within(
+                &self.path,
+                "POST",
+                "/v1/chat/completions",
+                &request,
+                Duration::from_secs(300),
+                until,
+            )
+            .map_err(|error| format!("the model: {error}"))?;
+            let digest = call_digest(&request, &answer.body);
+            if answer.status != 200 {
+                let why = serde_json::from_slice::<serde_json::Value>(&answer.body)
+                    .ok()
+                    .and_then(|value| value["error"]["message"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| String::from_utf8_lossy(&answer.body).into_owned());
+                return Err(format!("the model ({}): {why}", answer.status));
+            }
+            let assistant = openai::read(&answer.body);
+            if let crate::message::Stop::Error(why) = &assistant.stop {
+                let why = why.clone();
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(format!("the model: {why}"));
+            }
+            return Ok(Completion {
+                assistant,
+                digest,
+                bytes_in: request.len(),
+                bytes_out: answer.body.len(),
+            });
         }
-        Ok(Completion {
-            assistant: openai::read(&answer.body),
-            digest,
-            bytes_in: request.len(),
-            bytes_out: answer.body.len(),
-        })
+        unreachable!("the request loop returns after its second attempt")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::message::Stop;
+
+    fn provider(directory: &Path, answers: &[&[u8]]) -> (Island, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let path = directory.join("model.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let bodies: Vec<Vec<u8>> = answers.iter().map(|body| body.to_vec()).collect();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request = vec![0; length];
+                reader.read_exact(&mut request).unwrap();
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(request);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (Island::new(&path), requests)
+    }
+
+    fn lock_requests(requests: &Arc<Mutex<Vec<Vec<u8>>>>) -> MutexGuard<'_, Vec<Vec<u8>>> {
+        requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    const PARTIAL: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+    const WHOLE: &[u8] =
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"whole\"},\"finish_reason\":\"stop\"}]}\n\n";
+
+    #[test]
+    fn an_incomplete_response_is_retried_once_and_then_succeeds() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut island, requests) = provider(directory.path(), &[PARTIAL, WHOLE]);
+        let completion = island.complete(&[], &[], None).unwrap();
+        assert_eq!(completion.assistant.stop, Stop::Stop);
+        assert_eq!(completion.assistant.text, "whole");
+        let requests = lock_requests(&requests);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0], requests[1],
+            "the retry repeats the same request"
+        );
+    }
+
+    #[test]
+    fn a_second_incomplete_response_fails_after_exactly_two_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut island, requests) = provider(directory.path(), &[PARTIAL, PARTIAL]);
+        let error = island.complete(&[], &[], None).unwrap_err();
+        assert!(error.contains("incomplete provider stream"), "{error}");
+        let requests = lock_requests(&requests);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0], requests[1],
+            "the retry repeats the same request"
+        );
+    }
+
+    #[test]
+    fn a_valid_first_response_is_not_retried() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut island, requests) = provider(directory.path(), &[WHOLE]);
+        let completion = island.complete(&[], &[], None).unwrap();
+        assert_eq!(completion.assistant.stop, Stop::Stop);
+        assert_eq!(lock_requests(&requests).len(), 1);
+    }
+
+    #[test]
+    fn a_dribbling_response_cannot_outlive_the_turn_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0; length];
+            reader.read_exact(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                WHOLE.len()
+            )
+            .unwrap();
+            // Every piece arrives before an inactivity timeout, but the body
+            // as a whole crosses the turn's absolute deadline.
+            for byte in WHOLE {
+                if stream.write_all(&[*byte]).is_err() || stream.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let mut island = Island::new(&path);
+        let started = Instant::now();
+        let error = island
+            .complete(&[], &[], Some(Duration::from_millis(80)))
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "{error}");
+        assert!(error.contains("turn deadline"), "{error}");
+    }
+
+    #[test]
+    fn a_non_stream_response_stays_supported_at_the_model_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let whole = json!({"choices": [{"message": {"content": "not streamed"}}]}).to_string();
+        let (mut island, requests) = provider(directory.path(), &[whole.as_bytes()]);
+        let completion = island.complete(&[], &[], None).unwrap();
+        assert_eq!(completion.assistant.text, "not streamed");
+        assert_eq!(lock_requests(&requests).len(), 1);
     }
 }
